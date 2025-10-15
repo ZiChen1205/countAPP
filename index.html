@@ -1,0 +1,536 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>佛法計數器</title>
+    <!-- 載入 Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- 載入 Inter 字體 -->
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
+    <style>
+        /* 針對行動裝置優化字體與觸控體驗 */
+        body {
+            font-family: 'Inter', 'Noto Sans TC', sans-serif;
+            -webkit-tap-highlight-color: transparent; /* 移除點擊時的藍色背景 */
+        }
+        /* 確保全屏響應，並使用柔和的背景色 */
+        #app {
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+            background-color: #f8fafc; /* Slate 50 */
+        }
+        /* 定義主要點擊區域的樣式 */
+        .mantra-tap-area {
+            cursor: pointer;
+            user-select: none;
+            flex-grow: 1;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            padding: 1.5rem;
+            text-align: center;
+            transition: background-color 0.1s;
+        }
+        /* 點擊時的視覺回饋 */
+        .mantra-tap-area:active {
+            background-color: #f1f5f9; /* Slate 100 */
+        }
+        /* 自定義捲軸 */
+        .scrollable-container::-webkit-scrollbar {
+            width: 0;
+            height: 0;
+        }
+    </style>
+</head>
+<body>
+    <div id="app" class="relative">
+        <!-- 應用程式主界面將在這裡渲染 -->
+        <div id="content" class="flex flex-col flex-grow">
+            <!-- 載入中的指示器 -->
+            <div id="loading-indicator" class="flex flex-col items-center justify-center p-8 text-indigo-600">
+                <svg class="animate-spin h-8 w-8 text-indigo-500" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                    <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                    <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                </svg>
+                <p class="mt-4 text-sm font-medium">正在載入您的紀錄...</p>
+            </div>
+        </div>
+    </div>
+
+    <!-- 載入 Firebase SDKs (v11.6.1) -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, onSnapshot, setDoc, updateDoc, increment, getDoc, collection } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // 設定 Firebase 日誌級別為 Debug (用於除錯)
+        setLogLevel('Debug');
+
+        // 全域變數初始化
+        let app, db, auth, appId;
+        let userId = null;
+        let unsubscribe = null; // 用於停止 Firestore 監聽
+        
+        // 應用程式狀態管理
+        let state = {
+            view: 'menu', // 'menu' or 'mantra'
+            selectedMantra: null,
+            counts: {}, // { mantraKey: { daily: 0, total: 0, lastDate: 'YYYY-MM-DD' } }
+            isAuthReady: false,
+            useFirebase: false, // 新增狀態：是否使用 Firebase 儲存
+        };
+
+        // --- 外部部署配置區 (如果您在外部伺服器部署，請修改這裡) ---
+        // 將您的 Firebase 專案配置資訊貼到這裡以啟用數據儲存功能。
+        const EXTERNAL_FIREBASE_CONFIG = {
+            // apiKey: "YOUR_API_KEY",
+            // authDomain: "YOUR_AUTH_DOMAIN",
+            // projectId: "YOUR_PROJECT_ID",
+            // storageBucket: "YOUR_STORAGE_BUCKET",
+            // messagingSenderId: "YOUR_MESSAGING_SENDER_ID",
+            // appId: "YOUR_APP_ID"
+        };
+        // ------------------------------------
+
+        // --- 核心資料 ---
+
+        const MANTRAS = {
+            zhunti: {
+                title: '準提神咒',
+                text: [
+                    '功德廣大，能滿一切世間、出世間願，降伏一切魔難，消除重罪。'
+                ],
+                // 原始咒語包含注音，但渲染時將移除
+                mantra: '唵 (ㄨㄥˋ) 哲隸 (ㄓㄜˊ ㄌㄧˋ) 主隸 (ㄓㄨˇ ㄌㄧˋ) 準提 (ㄓㄨㄣˇ ㄊㄧˊ) 娑婆訶 (ㄙㄨㄛ ㄆㄛˊ ㄏㄜ)',
+            },
+            jiejie: {
+                title: '解結咒 (化解惡緣專用)',
+                text: [
+                    '【針對化解特定惡緣之祈請文】',
+                    '請大慈大悲觀世音菩薩保佑我 **XXX**（您的名字）與 **YYY**（親友或同事的名字），化解惡緣。',
+                    '此咒專用於懺悔和化解您與特定對象之間的冤結，使關係得以和睦與善解。'
+                ],
+                // 原始咒語包含注音，但渲染時將移除
+                mantra: '唵 齒令金匝勝金匝 我今為汝解金匝 終不為汝結金匝 唵 祥中祥 吉中吉 波羅會上有珠琍 一切冤家化吉祥 摩訶般若般羅密',
+            },
+            lvdm: {
+                title: '綠度母心經',
+                text: [
+                    '消除一切災難、惡業，滿足一切願求，增長智慧福德，得一切所求。',
+                ],
+                // 原始咒語包含注音，但渲染時將移除
+                mantra: '嗡 (ㄨㄥ) 達 (ㄉㄚˊ) 咧 (ㄌㄧㄝˋ) 嘟 (ㄉㄨ) 達 (ㄉㄚˊ) 咧 (ㄌㄧㄝˋ) 嘟 (ㄉㄨ) 咧 (ㄌㄧㄝˋ) 梭 (ㄙㄨㄛ) 哈 (ㄏㄚ)',
+            },
+            monazh: {
+                title: '摩利支天菩薩心咒',
+                text: [
+                    '此咒具大神力，能隱身、護身、除障，幫助修行者消除魔難，避免一切災厄與口舌是非。'
+                ],
+                // 原始咒語包含注音，但渲染時將移除
+                mantra: '唵 (ㄨㄥˋ) 摩利支依 (ㄇㄛˊ ㄌㄧˋ ㄓ ㄧ) 娑訶 (ㄙㄨㄛ ㄏㄜ)',
+            }
+        };
+
+        // --- Firebase/資料庫功能 ---
+
+        function getTodayDate() {
+            const d = new Date();
+            const year = d.getFullYear();
+            const month = String(d.getMonth() + 1).padStart(2, '0');
+            const day = String(d.getDate()).padStart(2, '0');
+            return `${year}-${month}-${day}`;
+        }
+
+        /**
+         * 設置 Firestore 監聽器，即時更新 UI (只在啟用 Firebase 時調用)
+         */
+        function setupFirestoreListener(uid) {
+            if (!state.useFirebase || !uid) return;
+
+            if (unsubscribe) {
+                unsubscribe(); // 先取消舊的監聽
+            }
+            const docRef = doc(db, `artifacts/${appId}/users/${uid}/mantra_tracker`, 'counts');
+
+            unsubscribe = onSnapshot(docRef, (docSnap) => {
+                console.log("Firestore Snapshot received. Document exists:", docSnap.exists());
+                const today = getTodayDate();
+                let newCounts = {};
+                let needsUpdate = false;
+                
+                if (docSnap.exists()) {
+                    const data = docSnap.data();
+                    // 檢查每個咒語是否需要進行日計數重置
+                    Object.keys(MANTRAS).forEach(key => {
+                        const savedData = data[key] || { total: 0, daily: 0, lastDate: '1970-01-01' };
+                        
+                        // 判斷是否需要重置日計數
+                        if (savedData.lastDate !== today) {
+                            newCounts[key] = {
+                                total: savedData.total,
+                                daily: 0, // 重置日計數
+                                lastDate: today // 更新日期
+                            };
+                            if (savedData.daily > 0) needsUpdate = true; // 如果舊的日計數不為零，則需要寫回
+                        } else {
+                            newCounts[key] = savedData;
+                        }
+                    });
+                } else {
+                    // 如果文件不存在，初始化為零
+                    Object.keys(MANTRAS).forEach(key => {
+                        newCounts[key] = { total: 0, daily: 0, lastDate: today };
+                    });
+                    needsUpdate = true; // 第一次啟動也需要寫入
+                }
+                
+                // 更新應用程式狀態
+                state.counts = newCounts;
+                
+                // 如果偵測到需要重置日計數 (當日第一次載入)
+                if (needsUpdate) {
+                    const updatePayload = {};
+                    Object.keys(newCounts).forEach(key => {
+                        // 只更新需要變動的字段，尤其是 lastDate
+                        updatePayload[key] = newCounts[key];
+                    });
+                    
+                    // 修正: 確保 renderApp 在 setDoc 完成或失敗後運行
+                    setDoc(docRef, updatePayload, { merge: true })
+                        .catch(e => console.error("Firestore 日期更新失敗:", e))
+                        .finally(renderApp); // 無論成功或失敗都嘗試繪製介面
+                } else {
+                    renderApp(); // 如果不需要寫入操作，則直接繪製介面
+                }
+
+            }, (error) => {
+                console.error("Firestore 監聽錯誤:", error);
+                document.getElementById('content').innerHTML = `
+                    <div class="p-8 text-center text-red-600">資料庫連線失敗或權限不足。</div>
+                `;
+            });
+        }
+
+        /**
+         * 增加計數，並將更新寫入 Firestore (僅增量更新)
+         */
+        async function incrementCount() {
+            const mantraKey = state.selectedMantra;
+            if (!mantraKey) return;
+            
+            const today = getTodayDate();
+
+            // 確保本地狀態已根據日期更新
+            if (state.counts[mantraKey].lastDate !== today) {
+                // 如果本地狀態尚未重置，先強制重置本地狀態
+                state.counts[mantraKey].daily = 0;
+                state.counts[mantraKey].lastDate = today;
+                
+                // 如果是 Firebase 模式，需要先強制寫入重置，避免計數錯誤
+                if (state.useFirebase && userId) {
+                    const docRef = doc(db, `artifacts/${appId}/users/${userId}/mantra_tracker`, 'counts');
+                    const resetPayload = {};
+                    resetPayload[mantraKey] = {
+                        total: state.counts[mantraKey].total, // 保持總數不變
+                        daily: 0,
+                        lastDate: today
+                    };
+
+                    try {
+                        await setDoc(docRef, resetPayload, { merge: true });
+                    } catch (e) {
+                        console.error("Firestore Reset Error:", e);
+                    }
+                }
+            }
+
+            // 本地計數增加 (無論是否啟用 Firebase 都執行)
+            state.counts[mantraKey].daily += 1;
+            state.counts[mantraKey].total += 1;
+            
+            // 寫入 Firestore (僅在啟用 Firebase 且有 userId 時執行)
+            if (state.useFirebase && userId) {
+                const docRef = doc(db, `artifacts/${appId}/users/${userId}/mantra_tracker`, 'counts');
+                const updatePayload = {};
+                updatePayload[`${mantraKey}.daily`] = increment(1);
+                updatePayload[`${mantraKey}.total`] = increment(1);
+                updatePayload[`${mantraKey}.lastDate`] = today;
+
+                try {
+                    await updateDoc(docRef, updatePayload);
+                } catch (e) {
+                    // 如果文件不存在，需要先創建
+                    if (e.code === 'not-found' || e.message.includes('No document to update')) {
+                        const initialData = {};
+                        Object.keys(MANTRAS).forEach(key => {
+                            initialData[key] = { total: 0, daily: 0, lastDate: today };
+                        });
+
+                        // 設置初始文檔
+                        await setDoc(docRef, initialData);
+                        
+                        // 重新加載狀態以確保本地和雲端同步：再次嘗試更新，以計入當次點擊
+                        setTimeout(() => {
+                            updateDoc(docRef, updatePayload).catch(err => console.error("Retry Update Error:", err));
+                        }, 100);
+
+                    } else {
+                        console.error("Firestore Update Error:", e);
+                        // 失敗時，本地計數退回
+                        state.counts[mantraKey].daily -= 1;
+                        state.counts[mantraKey].total -= 1;
+                    }
+                }
+            }
+            
+            // 更新 UI
+            renderMantraView();
+        }
+
+
+        // --- UI 渲染功能 ---
+        
+        const contentDiv = document.getElementById('content');
+        
+        function renderApp() {
+            if (!state.isAuthReady) {
+                // 仍在載入中，不渲染其他內容
+                return;
+            }
+
+            // 檢查 #loading-indicator 是否存在，因為它在渲染菜單/咒語頁面時會被移除
+            const loadingIndicator = document.getElementById('loading-indicator');
+            if (loadingIndicator) {
+                loadingIndicator.classList.add('hidden');
+            }
+            
+            if (state.view === 'menu') {
+                renderMenuView();
+            } else if (state.view === 'mantra') {
+                renderMantraView();
+            }
+        }
+
+        function renderMenuView() {
+            let configWarning = '';
+            if (!state.useFirebase) {
+                configWarning = `
+                    <div class="p-4 bg-yellow-100 text-yellow-700 text-sm font-medium rounded-lg mt-4 border border-yellow-300">
+                        <p>⚠️ **本地模式警告**：未偵測到 Firebase 配置，紀錄將不會儲存或同步。</p>
+                        <p class="text-xs mt-1">請手動配置或在支援環境中運行，以啟用儲存功能。</p>
+                    </div>
+                `;
+            }
+
+            let menuHtml = `
+                <div class="p-6 bg-white shadow-lg sticky top-0 z-10 rounded-b-xl">
+                    <h1 class="text-3xl font-bold text-center text-indigo-700">念咒計數儀</h1>
+                    <p class="mt-2 text-center text-sm text-gray-500">請點選您想持誦的經文，點擊頁面即可計數。</p>
+                    ${state.useFirebase ? `<p class="mt-1 text-center text-xs text-gray-400">用戶 ID: <span class="truncate">${userId}</span></p>` : ''}
+                    ${configWarning}
+                </div>
+                <div class="scrollable-container p-4 flex-grow space-y-3">
+            `;
+            
+            Object.keys(MANTRAS).forEach(key => {
+                const mantra = MANTRAS[key];
+                // 即使在本地模式，也讀取本地 state 的計數
+                const count = state.counts[key] || { daily: 0, total: 0 }; 
+                
+                menuHtml += `
+                    <div data-key="${key}" class="mantra-item flex justify-between items-center bg-white p-5 rounded-xl shadow-md border border-indigo-100 transform transition duration-300 hover:scale-[1.02] active:shadow-lg active:scale-[0.98] active:bg-indigo-50">
+                        <div>
+                            <h2 class="text-xl font-semibold text-gray-800">${mantra.title}</h2>
+                            <p class="text-xs text-indigo-500 mt-1">今日: ${count.daily.toLocaleString()} 次 / 總數: ${count.total.toLocaleString()} 次</p>
+                        </div>
+                        <div class="text-2xl text-indigo-600">
+                            <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                                <path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7" />
+                            </svg>
+                        </div>
+                    </div>
+                `;
+            });
+
+            menuHtml += `</div>`;
+            contentDiv.innerHTML = menuHtml;
+            
+            // 綁定事件
+            contentDiv.querySelectorAll('.mantra-item').forEach(item => {
+                item.addEventListener('click', () => {
+                    state.selectedMantra = item.dataset.key;
+                    state.view = 'mantra';
+                    renderApp();
+                });
+            });
+        }
+
+        function renderMantraView() {
+            if (!state.selectedMantra) {
+                state.view = 'menu';
+                renderApp();
+                return;
+            }
+            
+            const mantraKey = state.selectedMantra;
+            const mantraData = MANTRAS[mantraKey];
+            const countData = state.counts[mantraKey] || { daily: 0, total: 0 };
+
+            let configWarningHtml = '';
+            if (!state.useFirebase) {
+                 configWarningHtml = `
+                    <div class="p-2 bg-red-100 text-red-700 text-sm text-center font-medium shadow-inner">
+                        <p>⚠️ **本地模式：計數不會被儲存。**</p>
+                    </div>
+                `;
+            }
+
+            contentDiv.innerHTML = `
+                <!-- 頂部導航/計數顯示區 -->
+                <header class="sticky top-0 w-full flex justify-between items-center p-4 bg-indigo-600 text-white shadow-xl z-20">
+                    <button id="back-button" class="p-2 rounded-full hover:bg-indigo-700 transition duration-150 active:scale-95">
+                        <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                            <path stroke-linecap="round" stroke-linejoin="round" d="M15 19l-7-7 7-7" />
+                        </svg>
+                    </button>
+                    <h1 class="text-xl font-semibold">${mantraData.title}</h1>
+                    <!-- 右上角計數器：主要點擊目標之一 -->
+                    <button id="daily-count-button" class="flex flex-col items-center justify-center p-2 rounded-xl bg-indigo-500 hover:bg-indigo-700 transition duration-150 active:scale-95">
+                        <span class="text-sm">今日次數</span>
+                        <span class="text-lg font-bold">${countData.daily.toLocaleString()}</span>
+                    </button>
+                </header>
+                ${configWarningHtml}
+
+                <!-- 點擊計數主要區域 -->
+                <div id="mantra-tap-area" class="mantra-tap-area bg-white text-gray-800">
+                    
+                    <!-- 經文排版邏輯：將所有注音移除，只保留漢字 -->
+                    <div class="text-xl font-extrabold text-indigo-600 mb-6 flex flex-wrap justify-center max-w-full px-2">
+                        ${mantraData.mantra.split(' ').map(p => {
+                            // 提取漢字部分 (移除所有括號及其內容)
+                            const character = p.replace(/\s*\(.*?\)\s*/g, '');
+                            
+                            // 確保只顯示漢字，如果漢字為空則不顯示
+                            if (character.trim().length === 0) return ''; 
+
+                            return `
+                                <span class="inline-flex items-baseline mx-1 mb-2">
+                                    <!-- 顯示咒語漢字 (大字) -->
+                                    <span class="text-2xl font-bold">${character}</span>
+                                </span>
+                            `;
+                        }).join('')}
+                    </div>
+
+                    <div class="w-full max-w-lg p-4 bg-indigo-50 rounded-xl shadow-inner border border-indigo-200">
+                        <p class="text-sm font-medium text-gray-600 mb-2">經文功效：</p>
+                        ${mantraData.text.map(line => `<p class="text-base leading-relaxed text-gray-700">${line}</p>`).join('')}
+                    </div>
+
+                    <p class="mt-8 text-sm text-gray-400">（點擊頁面任一處即可開始計數）</p>
+                </div>
+
+                <!-- 右下角總數顯示區 (固定在底部) -->
+                <div class="fixed bottom-0 right-0 m-4 p-3 bg-gray-800 text-white rounded-xl shadow-2xl opacity-90">
+                    <span class="text-xs font-light block">總累計次數</span>
+                    <span class="text-2xl font-extrabold">${countData.total.toLocaleString()}</span>
+                </div>
+            `;
+            
+            // 綁定事件
+            document.getElementById('back-button').addEventListener('click', () => {
+                state.view = 'menu';
+                state.selectedMantra = null;
+                renderApp();
+            });
+
+            // 將點擊事件綁定到整個點擊區域和右上角按鈕
+            document.getElementById('mantra-tap-area').addEventListener('click', incrementCount);
+            document.getElementById('daily-count-button').addEventListener('click', (e) => {
+                e.stopPropagation(); // 避免重複計數
+                incrementCount();
+            });
+        }
+        
+        // --- 初始化與認證 ---
+        
+        /**
+         * 啟動應用程式
+         */
+        async function startApp() {
+            // 1. 嘗試從運行環境獲取配置
+            const platformAppId = typeof __app_id !== 'undefined' ? __app_id : null;
+            const platformFirebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+            const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+            // 2. 確定最終使用的配置
+            const effectiveFirebaseConfig = platformFirebaseConfig && Object.keys(platformFirebaseConfig).length > 0
+                ? platformFirebaseConfig // 優先使用平台提供的
+                : (EXTERNAL_FIREBASE_CONFIG.apiKey ? EXTERNAL_FIREBASE_CONFIG : null); // 否則檢查外部配置 (至少需要 apiKey)
+
+            // 3. 設定 Firebase 啟用狀態
+            state.useFirebase = effectiveFirebaseConfig !== null;
+
+            // 4. 初始化所有計數為零，以防止在數據載入前計數出現問題
+            Object.keys(MANTRAS).forEach(key => {
+                state.counts[key] = { daily: 0, total: 0, lastDate: getTodayDate() };
+            });
+            
+            // 5. 處理 Firebase 或本地模式
+            if (state.useFirebase) {
+                // 如果是平台提供的配置，使用平台 ID；如果是外部配置，使用配置中的 ID
+                appId = platformAppId || effectiveFirebaseConfig.projectId; 
+                
+                // 初始化 Firebase 服務
+                app = initializeApp(effectiveFirebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+
+                // 處理身份驗證 (使用平台 Token 或匿名登入)
+                try {
+                    if (initialAuthToken) {
+                        await signInWithCustomToken(auth, initialAuthToken);
+                    } else {
+                        await signInAnonymously(auth);
+                    }
+                } catch (error) {
+                    console.error("Firebase Auth Error:", error);
+                    // 即使認證失敗，我們也讓應用程式繼續，但數據庫操作會失敗
+                }
+
+                // 監聽身份狀態變化 (確保 userId 正確)
+                onAuthStateChanged(auth, (user) => {
+                    if (user) {
+                        userId = user.uid;
+                        state.isAuthReady = true;
+                        // 設置 Firestore 監聽器並開始同步資料
+                        setupFirestoreListener(userId);
+                    } else {
+                        // 匿名登入失敗或登出，將進入未儲存狀態
+                        console.log("Firebase User is not signed in.");
+                        state.isAuthReady = true;
+                        userId = crypto.randomUUID(); // 使用臨時 ID 避免錯誤
+                        renderApp();
+                    }
+                });
+
+            } else {
+                // 本地模式：直接設置為就緒狀態，使用臨時 ID
+                userId = crypto.randomUUID(); 
+                state.isAuthReady = true;
+                console.log("正在以本地模式運行，數據不會儲存。");
+                renderApp(); // 直接繪製介面
+            }
+        }
+
+        // 頁面載入完成後啟動
+        window.onload = startApp;
+
+    </script>
+</body>
+</html>
